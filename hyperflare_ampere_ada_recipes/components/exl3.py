@@ -1872,10 +1872,29 @@ def _remap_mixed_rate_routes_kernel(
     safe_eid = tl.where(valid, eid, 0)
     b = tl.load(e2b_ptr + safe_eid, mask=valid, other=-1)
     s = tl.load(e2s_ptr + safe_eid, mask=valid, other=-1)
-    hit = valid & (b == bucket_id)
+    if bucket_id == -1:
+        bucket = tl.program_id(1)
+        out_offs = bucket * n_elems + offs
+    else:
+        bucket = bucket_id
+        out_offs = offs
+    hit = valid & (b == bucket)
     w = tl.load(wts_ptr + offs, mask=hit, other=0.0)
-    tl.store(out_ids_ptr + offs, tl.where(hit, s, -1), mask=mask)
-    tl.store(out_wts_ptr + offs, tl.where(hit, w, 0.0), mask=mask)
+    tl.store(out_ids_ptr + out_offs, tl.where(hit, s, -1), mask=mask)
+    tl.store(out_wts_ptr + out_offs, tl.where(hit, w, 0.0), mask=mask)
+
+
+@triton.jit
+def _sum_decode_buckets_kernel(
+    buckets_ptr, dst_ptr, BUCKETS: tl.constexpr, ELEMS: tl.constexpr,
+):
+    # Each W2 result is already rounded to the output dtype. Preserve bucket
+    # order and round only once more after the sequential FP32 additions.
+    offs = tl.program_id(0) * 128 + tl.arange(0, 128)
+    acc = tl.full((128,), 0.0, tl.float32)
+    for b in tl.static_range(BUCKETS):
+        acc += tl.load(buckets_ptr + b * ELEMS + offs).to(tl.float32)
+    tl.store(dst_ptr + offs, acc)
 
 
 class PreparedEXL3RoutedExperts:
@@ -2662,7 +2681,9 @@ class PreparedEXL3MixedRateRoutedExperts:
     Remaps ``[T, K]`` global expert IDs into per-bucket local IDs (marking
     experts outside the bucket as ``-1`` with weight ``0.0``) using stream-pool
     scratch buffers and dispatches each bitrate bucket through
-    ``PreparedEXL3RoutedExperts``. For prefill graphs when contiguous packed
+    ``PreparedEXL3RoutedExperts``. Small-M decode remaps all buckets together
+    and sums their rounded outputs in bucket order in FP32. For prefill
+    graphs when contiguous packed
     Hadamard scales are provided, hoists
     ``had_r_128_expert_{pre,clamped_relu2_bridge,post_reduce}`` outside the
     bucket loop so each Hadamard transform executes once per layer without
@@ -2864,15 +2885,20 @@ class PreparedEXL3MixedRateRoutedExperts:
         self._hoist_hadamard = (
             (not all_small_m) and has_packed_scales and all_w4a16_supported
         )
+        # Small-M widths are multiples of 128. Separate planes let a single
+        # launch remap every bucket and another reduce all W2 outputs.
+        self._planes = len(weights.buckets) if all_small_m else 1
         self._needs_fp32_bucket_accum = (
-            (not self._hoist_hadamard) and len(weights.buckets) > 1
+            not all_small_m and not self._hoist_hadamard and len(weights.buckets) > 1
         )
 
         state = _session_state(session)
         self._pool = state.moe_pool(self.device, workspace)
         self._pool.reserve_mixed_rate(
-            tk=self.tk,
-            out_elems=0 if self._hoist_hadamard else self.tokens * self.hidden_size,
+            tk=self._planes * self.tk,
+            out_elems=(
+                0 if self._hoist_hadamard else self._planes * self.tokens * self.hidden_size
+            ),
             out_dtype=None if self._hoist_hadamard else self.output_dtype,
             accum_f32_elems=(
                 self.tokens * self.hidden_size if self._needs_fp32_bucket_accum else 0
@@ -2892,11 +2918,11 @@ class PreparedEXL3MixedRateRoutedExperts:
             PreparedEXL3RoutedExperts(
                 hidden,
                 bw,
-                self._bucket_ids,
-                self._bucket_weights,
+                self._bucket_ids[: self.tokens],
+                self._bucket_weights[: self.tokens],
                 output
-                if (self._hoist_hadamard or not self._needs_fp32_bucket_accum)
-                else self._bucket_out,
+                if self._hoist_hadamard or len(weights.buckets) == 1
+                else self._bucket_out[: self.tokens],
                 session=session,
                 name=f"{name}.bucket_{b_idx}",
                 workspace=workspace,
@@ -2906,7 +2932,7 @@ class PreparedEXL3MixedRateRoutedExperts:
             for b_idx, bw in enumerate(weights.buckets)
         )
         block = 256
-        self._remap_grid = (triton.cdiv(self.tk, block), 1, 1)
+        self._remap_grid = (triton.cdiv(self.tk, block), self._planes, 1)
         self._remap_opts = tuple(
             dict(
                 bucket_id=b_idx,
@@ -2915,7 +2941,7 @@ class PreparedEXL3MixedRateRoutedExperts:
                 BLOCK=block,
                 num_warps=4,
             )
-            for b_idx in range(len(weights.buckets))
+            for b_idx in ([-1] if self._planes > 1 else range(len(weights.buckets)))
         )
         self._remap_compiled = tuple(
             prepare_triton(
@@ -2933,6 +2959,16 @@ class PreparedEXL3MixedRateRoutedExperts:
             ).compiled
             for opts in self._remap_opts
         )
+        if self._planes > 1:
+            elems = self.tokens * self.hidden_size
+            self._sum_grid = (elems // 128, 1, 1)
+            self._sum_opts = dict(BUCKETS=self._planes, ELEMS=elems, num_warps=1)
+            self._sum_compiled = prepare_triton(
+                _sum_decode_buckets_kernel,
+                (self._bucket_out, output),
+                self._sum_grid,
+                **self._sum_opts,
+            ).compiled
         self._pack_id_opts: dict[str, int] | None = None
         self._pack_id_compiled = None
         if self._hoist_hadamard:
@@ -2956,11 +2992,12 @@ class PreparedEXL3MixedRateRoutedExperts:
             self._pool.bucket_ids is not None
             and self._pool.bucket_weights is not None
         )
-        self._bucket_ids = self._pool.bucket_ids[: self.tk].view(
-            self.tokens, self.top_k
+        rows = self._planes * self.tokens
+        self._bucket_ids = self._pool.bucket_ids[: rows * self.top_k].view(
+            rows, self.top_k
         )
-        self._bucket_weights = self._pool.bucket_weights[: self.tk].view(
-            self.tokens, self.top_k
+        self._bucket_weights = self._pool.bucket_weights[: rows * self.top_k].view(
+            rows, self.top_k
         )
         if self._pool.packed_ids is not None:
             self._packed_ids = self._pool.packed_ids[: self.tk].view(
@@ -2968,9 +3005,18 @@ class PreparedEXL3MixedRateRoutedExperts:
             )
         if not self._hoist_hadamard:
             backing_out = self._pool.bucket_out_by_dtype[self.output_dtype]
-            self._bucket_out = backing_out[: self.tokens * self.hidden_size].view(
-                self.tokens, self.hidden_size
+            self._bucket_out = backing_out[: rows * self.hidden_size].view(
+                rows, self.hidden_size
             )
+            if self._planes > 1:
+                self._decode_planes = tuple(
+                    zip(
+                        self._bucket_ids.split(self.tokens),
+                        self._bucket_weights.split(self.tokens),
+                        self._bucket_out.split(self.tokens),
+                        strict=True,
+                    )
+                )
             if self._needs_fp32_bucket_accum:
                 assert self._pool.bucket_accum_f32 is not None
                 self._bucket_accum_f32 = self._pool.bucket_accum_f32[
@@ -3211,25 +3257,37 @@ class PreparedEXL3MixedRateRoutedExperts:
 
         assert self._bucket_out is not None
         if not self._needs_fp32_bucket_accum:
-            op, compiled, opts = (
-                self._bucket_ops[0],
-                self._remap_compiled[0],
-                self._remap_opts[0],
-            )
             launch_triton(
                 _remap_mixed_rate_routes_kernel,
-                compiled,
+                self._remap_compiled[0],
                 (ids, wts, e2b, e2s, self._bucket_ids, self._bucket_weights),
                 self._remap_grid,
-                **opts,
+                **self._remap_opts[0],
             )
-            op(
-                x,
-                self._bucket_ids,
-                self._bucket_weights,
-                output=dst,
-                num_valid_tokens=num_valid_tokens,
+            if self._planes == 1:
+                return self._bucket_ops[0](
+                    x,
+                    self._bucket_ids,
+                    self._bucket_weights,
+                    output=dst,
+                    num_valid_tokens=num_valid_tokens,
+                )
+            for op, (local_ids, local_wts, out) in zip(
+                self._bucket_ops, self._decode_planes, strict=True
+            ):
+                op(x, local_ids, local_wts, output=out, num_valid_tokens=num_valid_tokens)
+            # Strided or misaligned overrides can reuse the first plane once
+            # the corresponding elements from every plane have been loaded.
+            direct = dst.is_contiguous() and dst.storage_offset() % 8 == 0
+            launch_triton(
+                _sum_decode_buckets_kernel,
+                self._sum_compiled,
+                (self._bucket_out, dst if direct else self._bucket_out),
+                self._sum_grid,
+                **self._sum_opts,
             )
+            if not direct:
+                dst.copy_(self._decode_planes[0][2])
             return dst
 
         assert self._bucket_accum_f32 is not None

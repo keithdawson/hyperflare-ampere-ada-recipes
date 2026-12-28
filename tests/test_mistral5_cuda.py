@@ -362,7 +362,7 @@ def _routed_experts_ref(hidden, experts_list, topk_ids, topk_weights, clamp_scal
     return out
 
 
-@pytest.mark.parametrize("t_rows", [1, 4, 16])
+@pytest.mark.parametrize("t_rows", [1, 4, 8, 16])
 def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
     device = _require_sm8x_cuda()
     import torch
@@ -506,7 +506,7 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
         )
         torch.testing.assert_close(out_b0.float(), b0_ref, atol=8e-2, rtol=8e-2)
 
-    # Full PreparedEXL3MixedRateRoutedExperts check for T=1, 4, 16 (including K=1 chunked fallback at T=16).
+    # T=16 exercises the K=1 prefill fallback.
     from ignition.preparation.tuning import RecordedPreparationSession
 
     out_mixed = torch.empty((t_rows, h_dim), dtype=torch.bfloat16, device=device)
@@ -533,6 +533,27 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
         torch.testing.assert_close(out_mixed.float(), ref_mixed, atol=1e-1, rtol=1e-1)
         if t_rows > 1:
             assert torch.all(out_mixed[-1] == 0)
+        if t_rows <= 8:
+            # Replay the same graph across empty and active buckets. Use each
+            # rounded W2 output in the reference to check FP32 addition order.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                op(hidden, topk_ids, topk_weights)
+            partial = torch.empty_like(out_mixed)
+            for routes in ([-1, num_experts], [3, 0], [1, 2]):
+                topk_ids.copy_(torch.tensor(routes, device=device, dtype=torch.int32))
+                op._bucket_out.fill_(float("nan"))
+                graph.replay()
+                expected = torch.zeros_like(out_mixed, dtype=torch.float32)
+                valid = (topk_ids >= 0) & (topk_ids < num_experts)
+                safe = topk_ids.clamp(0, num_experts - 1)
+                for idx, bucket in enumerate(op._bucket_ops):
+                    hit = valid & (e2b[safe] == idx)
+                    local = torch.where(hit, e2s[safe], -1)
+                    weights = torch.where(hit, topk_weights, 0.0)
+                    bucket(hidden, local, weights, output=partial)
+                    expected.add_(partial)
+                assert torch.equal(out_mixed, expected.to(out_mixed.dtype))
         release_exl3_session_state(session)
 
 
