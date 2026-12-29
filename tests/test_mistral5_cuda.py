@@ -362,8 +362,59 @@ def _routed_experts_ref(hidden, experts_list, topk_ids, topk_weights, clamp_scal
     return out
 
 
-@pytest.mark.parametrize("t_rows", [1, 4, 8, 16])
-def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
+def _check_decode_destinations(op, expected):
+    """Replay both copy paths and verify that the first plane holds the sum."""
+    import torch
+
+    # A storage slice has its own base address. Its tensor offset can be zero
+    # even when the first element is two bytes past an aligned allocation.
+    backing = expected.new_full((expected.numel() + 2,), -17)
+    sliced = expected.new_empty(0).set_(
+        backing.untyped_storage()[2:-2], 0, expected.shape, expected.stride()
+    )
+    assert sliced.is_contiguous() and sliced.storage_offset() == 0
+    assert sliced.data_ptr() % 16 == 2
+    wide = expected.new_full((op.tokens, 2 * op.hidden_size), -17)
+    for dst in (sliced, wide[:, ::2]):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = op(output=dst)
+        assert result is dst
+        dst.fill_(float("nan"))
+        op._bucket_out.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(dst, expected)
+        assert torch.equal(op._decode_planes[0][2], expected)
+    assert backing[0].item() == backing[-1].item() == -17
+    assert torch.all(wide[:, 1::2] == -17)
+
+
+def _check_decode_addition_order(op):
+    """Make the FP32 association observable after conversion to FP16."""
+    import torch
+    from ignition.preparation.triton import launch_triton
+    from hyperflare_ampere_ada_recipes.components.exl3 import _sum_decode_buckets_kernel
+
+    # Even lanes lose the small term if either large term absorbs it first.
+    # Odd lanes lose the unit increment if the accumulator rounds to FP16.
+    values = ((32768, 2048), (-32768, 1), (2**-11, -2048))
+    for (_, _, plane), (even, odd) in zip(op._decode_planes, values, strict=True):
+        plane[:, ::2].fill_(even)
+        plane[:, 1::2].fill_(odd)
+    dst = torch.empty_like(op._decode_planes[0][2])
+    launch_triton(
+        _sum_decode_buckets_kernel,
+        op._sum_compiled,
+        (op._bucket_out, dst),
+        op._sum_grid,
+        **op._sum_opts,
+    )
+    assert torch.all(dst[:, ::2] == 2**-11)
+    assert torch.all(dst[:, 1::2] == 1)
+
+
+@pytest.mark.parametrize("t_rows,top_k", [(1, 2), (4, 2), (8, 2), (16, 2), (4, 3)])
+def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows, top_k):
     device = _require_sm8x_cuda()
     import torch
     from hyperflare_ampere_ada_recipes.components.exl3 import (
@@ -381,7 +432,7 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
     )
 
     gen = torch.Generator(device=device).manual_seed(400 + t_rows)
-    h_dim, inter_dim, top_k = 256, 256, 2
+    h_dim, inter_dim = 256, 256
     clamp_scale = 16.0
     h128 = _hadamard_128_matrix(device)
 
@@ -458,18 +509,15 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
 
     hidden = torch.randn((t_rows, h_dim), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
     # Include both active routes across all buckets and inactive -1 routes.
-    ids_list = []
-    for t in range(t_rows):
-        if t == t_rows - 1 and t_rows > 1:
-            ids_list.append([-1, -1])
-        elif t % 3 == 0:
-            ids_list.append([0, 2])
-        elif t % 3 == 1:
-            ids_list.append([-1, 3])
-        else:
-            ids_list.append([1, 0])
+    if top_k == 3:
+        ids_list = [[0, 1, 2], [2, 3, 1], [1, -1, 3], [-1, -1, -1]]
+    else:
+        patterns = ([0, 2], [-1, 3], [1, 0])
+        ids_list = [patterns[t % len(patterns)] for t in range(t_rows)]
+        if t_rows > 1:
+            ids_list[-1] = [-1, -1]
     topk_ids = torch.tensor(ids_list, dtype=torch.int32, device=device)
-    topk_weights = torch.full((t_rows, top_k), 0.5, dtype=torch.float32, device=device)
+    topk_weights = torch.full((t_rows, top_k), 1 / top_k, dtype=torch.float32, device=device)
 
     # Direct exl3_small_m_moe check on bucket 0 (K=1 / 1.5) for T <= 8.
     if t_rows <= 8:
@@ -509,7 +557,13 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
     # T=16 exercises the K=1 prefill fallback.
     from ignition.preparation.tuning import RecordedPreparationSession
 
-    out_mixed = torch.empty((t_rows, h_dim), dtype=torch.bfloat16, device=device)
+    if top_k == 3:
+        # Preparation must accept a misaligned FP16 output and still support
+        # direct stores to an aligned override of the same shape.
+        storage = torch.empty(t_rows * h_dim + 1, dtype=torch.float16, device=device)
+        out_mixed = storage[1:].view(t_rows, h_dim)
+    else:
+        out_mixed = torch.empty((t_rows, h_dim), dtype=torch.bfloat16, device=device)
     with RecordedPreparationSession(
         device=device,
         checkpoint="test",
@@ -526,21 +580,51 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
             session=session,
             name=f"test_mixed_moe_t{t_rows}",
         )
+        if top_k == 3:
+            op._finalize()
+            assert not op._views_stale()
+            old_planes = op._decode_planes
+            larger = PreparedEXL3MixedRateRoutedExperts(
+                hidden.repeat(2, 1),
+                mixed_weights,
+                topk_ids.repeat(2, 1),
+                topk_weights.repeat(2, 1),
+                out_mixed.repeat(2, 1),
+                session=session,
+                name="test_mixed_moe_pool_growth",
+            )
+            assert larger._pool is op._pool
+            assert op._views_stale()
         if getattr(session, "_requests", None):
             session.tune()
         op(hidden, topk_ids, topk_weights)
+        if top_k == 3:
+            assert not op._views_stale()
+            pool = op._pool
+            buffers = (pool.bucket_ids, pool.bucket_weights, pool.bucket_out_by_dtype[out_mixed.dtype])
+            for i, (old, bound) in enumerate(zip(old_planes, op._decode_planes, strict=True)):
+                for prev, view, buffer in zip(old, bound, buffers, strict=True):
+                    assert view.data_ptr() != prev.data_ptr()
+                    assert view.data_ptr() == buffer.data_ptr() + i * view.numel() * view.element_size()
         ref_mixed = _routed_experts_ref(hidden, experts_ref, topk_ids, topk_weights, clamp_scale, h128)
         torch.testing.assert_close(out_mixed.float(), ref_mixed, atol=1e-1, rtol=1e-1)
         if t_rows > 1:
             assert torch.all(out_mixed[-1] == 0)
         if t_rows <= 8:
+            assert op._planes == len(bucket_specs)
+            assert not op._needs_fp32_bucket_accum
+            assert op._sum_compiled is not None
             # Replay the same graph across empty and active buckets. Use each
             # rounded W2 output in the reference to check FP32 addition order.
+            aligned = torch.empty_like(out_mixed)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                op(hidden, topk_ids, topk_weights)
+                op(hidden, topk_ids, topk_weights, output=aligned)
             partial = torch.empty_like(out_mixed)
-            for routes in ([-1, num_experts], [3, 0], [1, 2]):
+            routes_to_test = ([-1, num_experts], [3, 0], [1, 2])
+            if top_k == 3:
+                routes_to_test = ([[-1, num_experts, -1]] * t_rows, ids_list)
+            for routes in routes_to_test:
                 topk_ids.copy_(torch.tensor(routes, device=device, dtype=torch.int32))
                 op._bucket_out.fill_(float("nan"))
                 graph.replay()
@@ -553,7 +637,11 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows):
                     weights = torch.where(hit, topk_weights, 0.0)
                     bucket(hidden, local, weights, output=partial)
                     expected.add_(partial)
-                assert torch.equal(out_mixed, expected.to(out_mixed.dtype))
+                assert torch.equal(aligned, expected.to(aligned.dtype))
+            if top_k == 3:
+                assert torch.equal(out_mixed, aligned)
+                _check_decode_destinations(op, aligned)
+                _check_decode_addition_order(op)
         release_exl3_session_state(session)
 
 

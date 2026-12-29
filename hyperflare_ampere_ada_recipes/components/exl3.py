@@ -2909,6 +2909,8 @@ class PreparedEXL3MixedRateRoutedExperts:
         self._packed_ids: torch.Tensor | None = None
         self._bucket_out: torch.Tensor | None = None
         self._bucket_accum_f32: torch.Tensor | None = None
+        self._decode_planes: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...] = ()
+        self._sum_compiled = None
 
         self._pool.ensure_remap_allocated()
         self._bind_pool_views()
@@ -2963,9 +2965,12 @@ class PreparedEXL3MixedRateRoutedExperts:
             elems = self.tokens * self.hidden_size
             self._sum_grid = (elems // 128, 1, 1)
             self._sum_opts = dict(BUCKETS=self._planes, ELEMS=elems, num_warps=1)
+            # Specialize on the aligned scratch destination even when the
+            # caller provides a misaligned output during preparation.
+            assert self._bucket_out is not None
             self._sum_compiled = prepare_triton(
                 _sum_decode_buckets_kernel,
-                (self._bucket_out, output),
+                (self._bucket_out, self._bucket_out),
                 self._sum_grid,
                 **self._sum_opts,
             ).compiled
@@ -3278,7 +3283,7 @@ class PreparedEXL3MixedRateRoutedExperts:
                 op(x, local_ids, local_wts, output=out, num_valid_tokens=num_valid_tokens)
             # Strided or misaligned overrides can reuse the first plane once
             # the corresponding elements from every plane have been loaded.
-            direct = dst.is_contiguous() and dst.storage_offset() % 8 == 0
+            direct = dst.is_contiguous() and int(dst.data_ptr()) % 16 == 0
             launch_triton(
                 _sum_decode_buckets_kernel,
                 self._sum_compiled,
